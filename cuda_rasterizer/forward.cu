@@ -89,9 +89,10 @@
     const float* shs,
     bool* clamped,
     float* rgb,
-	float* vertex_depth, 
+	float* vertex_depth,
 	const float* viewmatrix,
-    const glm::vec3* cam_pos)
+    const glm::vec3* cam_pos,
+    bool use_sh)
 {
     auto idx = cg::this_grid().thread_rank();
     if (idx >= V)
@@ -103,17 +104,21 @@
         vertices[3 * idx + 2]
     );
 
-    glm::vec3 result = computeColorFromSH(
-        idx, D, M,
-        glm::vec3(vertex.x, vertex.y, vertex.z),
-        *cam_pos,
-        shs,
-        clamped
-    );
+    // Precomputed colours bypass the SH evaluation entirely, but the
+    // per-vertex depth is part of the forward map in both colour modes.
+    if (use_sh) {
+        glm::vec3 result = computeColorFromSH(
+            idx, D, M,
+            glm::vec3(vertex.x, vertex.y, vertex.z),
+            *cam_pos,
+            shs,
+            clamped
+        );
 
-    rgb[3 * idx + 0] = result.x;
-    rgb[3 * idx + 1] = result.y;
-    rgb[3 * idx + 2] = result.z;
+        rgb[3 * idx + 0] = result.x;
+        rgb[3 * idx + 1] = result.y;
+        rgb[3 * idx + 2] = result.z;
+    }
 
 	float3 p_view = transformPoint4x3(vertex, viewmatrix);
 	// instead of the z coordinate as depth, lets take the distance to the camera
@@ -492,7 +497,7 @@
 	 float median_depth = {0};
 	 float median_contributor = {-1};
 
-	 int pixel_influence;
+	 int pixel_influence = -1;
  
 	 // Iterate over batches until all done or range is complete
 	 for (int i = 0; i < rounds; i++, toDo -= BLOCK_SIZE)
@@ -712,12 +717,13 @@
     const float* shs,
     bool* clamped,
     float* rgb,
-	float* vertex_depth, 
+	float* vertex_depth,
 	const float* viewmatrix,
-    const glm::vec3* cam_pos)
+    const glm::vec3* cam_pos,
+    bool use_sh)
  {
     computeVertexColorsCUDA<<<(V + 255) / 256, 256>>>(
-        V, D, M, vertices, shs, clamped, rgb, vertex_depth, viewmatrix, cam_pos
+        V, D, M, vertices, shs, clamped, rgb, vertex_depth, viewmatrix, cam_pos, use_sh
     );
  }
  

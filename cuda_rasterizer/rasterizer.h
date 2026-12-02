@@ -97,6 +97,7 @@ namespace CudaRasterizer
 			float* dL_dcolor,
 			float* dL_dsh,
 			float* dL_dpoints2D,
+			float* dL_dd,
 			float* dL_dvertice_depth,
 			bool debug);
 	};

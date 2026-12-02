@@ -300,20 +300,19 @@
 	 ), debug)
 
 
-	 if (colors_precomp == nullptr)
-	{
-		// Compute vertex colors in parallel
-		FORWARD::computeVertexColors(
-			V, D, M,
-			vertices,
-			shs,
-			geomState.clamped,
-			geomState.rgb,
-			geomState.vertex_depth,
-			viewmatrix,
-			(glm::vec3*)cam_pos
-		);
-	}
+	// Compute per-vertex colour (SH only) and per-vertex camera-space depth
+	// (both colour modes) in parallel.
+	FORWARD::computeVertexColors(
+		V, D, M,
+		vertices,
+		shs,
+		geomState.clamped,
+		geomState.rgb,
+		geomState.vertex_depth,
+		viewmatrix,
+		(glm::vec3*)cam_pos,
+		colors_precomp == nullptr
+	);
  
 	 // Compute prefix sum over full list of touched tile counts by triangles
 	 // E.g., [2, 3, 0, 2, 1] -> [2, 5, 5, 7, 8]
@@ -425,6 +424,7 @@
 	 float* dL_dcolor,
 	 float* dL_dsh,
 	 float* dL_dpoints2D,
+	 float* dL_dd,
 	 float* dL_dvertice_depth,
 	 bool debug)
  {
@@ -476,28 +476,30 @@
 		 dL_dnormal3D,
 		 dL_dcolor,
 		 dL_dpoints2D,
+		 dL_dd,
 		 dL_dvertice_depth), debug)
  
 
-	if (colors_precomp == nullptr) {
-		// Compute vertex color gradients in parallel
-		CHECK_CUDA(BACKWARD::computeVertexColorGradients(
-			V, D, M,
-			width, height,
-			viewmatrix,
-		 	projmatrix,
-			geomState.p_w,
-			vertices,
-			shs,
-			geomState.clamped,
-			(glm::vec3*)campos,
-			dL_dcolor,  // From render output
-			dL_dpoints2D,
-			(glm::vec3*)dL_dvertices3D,
-			dL_dsh,
-			dL_dvertice_depth
-		), debug)
-	}
+	// The vertex-level backward kernel applies the barycentric projection VJP
+	// and the vertex-depth VJP in both colour modes. The SH-specific color
+	// backward only runs when SH coefficients drive the forward.
+	CHECK_CUDA(BACKWARD::computeVertexColorGradients(
+		V, D, M,
+		width, height,
+		viewmatrix,
+		projmatrix,
+		geomState.p_w,
+		vertices,
+		shs,
+		geomState.clamped,
+		(glm::vec3*)campos,
+		dL_dcolor,  // From render output
+		dL_dpoints2D,
+		(glm::vec3*)dL_dvertices3D,
+		dL_dsh,
+		dL_dvertice_depth,
+		colors_precomp == nullptr
+	), debug)
 
 
 	 // Take care of the rest of preprocessing. Was the precomputed covariance
@@ -525,6 +527,8 @@
 		 (float2*)dL_dnormals,
 		 dL_doffsets,
 		 (float3*)dL_dmeans2D,
+		 dL_dpoints2D,
+		 dL_dd,
 		 dL_dopacity,
 		 dL_dnormal3D,
 		 dL_dcolor,

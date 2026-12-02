@@ -175,6 +175,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
   torch::Tensor dL_dvertices3D = torch::zeros({V, 3}, vertices.options());
   torch::Tensor dL_dvertice_weight = torch::zeros({V}, vertices.options());
   torch::Tensor dL_dpoints2D = torch::zeros({V, 2}, vertices.options());
+  torch::Tensor dL_dd = torch::zeros({P}, vertices.options());
 
   torch::Tensor dL_dnormals = torch::zeros({total_nb_points, 3}, vertices.options());
   torch::Tensor dL_doffsets = torch::zeros({total_nb_points, 3}, vertices.options());
@@ -221,6 +222,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
 	  dL_dcolors.contiguous().data_ptr<float>(),
 	  dL_dsh.contiguous().data_ptr<float>(),
 	  dL_dpoints2D.contiguous().data_ptr<float>(),
+	  dL_dd.contiguous().data_ptr<float>(),
 	  dL_dvertice_depth.contiguous().data_ptr<float>(),
 	  debug);
   }

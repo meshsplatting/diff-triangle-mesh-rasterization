@@ -211,7 +211,21 @@
 		 }
 	 }
 
- }
+	 // The SH color depends on the normalized view direction, which depends
+	 // on the vertex position.  Propagate that indirect path to the vertex.
+	 if (deg > 0) {
+		const glm::vec3 dL_ddir = {
+			dL_dRGB.x*dRGBdx.x + dL_dRGB.y*dRGBdx.y + dL_dRGB.z*dRGBdx.z,
+			dL_dRGB.x*dRGBdy.x + dL_dRGB.y*dRGBdy.y + dL_dRGB.z*dRGBdy.z,
+			dL_dRGB.x*dRGBdz.x + dL_dRGB.y*dRGBdz.y + dL_dRGB.z*dRGBdz.z
+		};
+		const float dir_len = glm::length(dir_orig);
+		if (dir_len > 1e-8f) {
+			const glm::vec3 dL_dpos = (dL_ddir - dir * glm::dot(dir, dL_ddir)) / dir_len;
+			dL_dvertices3D[idx] += dL_dpos;
+		}
+	 }
+}
  
 
  __global__ void computeVertexColorsCUDA(
@@ -227,9 +241,10 @@
 	const float* dL_dpoints2D,
 	glm::vec3* dL_dvertices3D,
 	float* dL_dsh,
-	const float* dL_dvertice_depth)
-{	
-	
+	const float* dL_dvertice_depth,
+	bool use_sh)
+{
+
     auto idx = cg::this_grid().thread_rank();
     if (idx >= V)
         return;
@@ -242,21 +257,46 @@
 	};
 
 	// back‑prop its own color→SH and color→position
-	computeColorFromSH(idx, D, M, vertex, *campos,
-		shs,
-		clamped,
-		(glm::vec3*)dL_dcolor,   
-		(glm::vec3*)dL_dvertices3D, 
-		(glm::vec3*)dL_dsh
-	);
+	// Precomputed colours are used directly by the forward, so neither the SH
+	// coefficients nor the view-direction path exist in that mode.
+	if (use_sh) {
+		computeColorFromSH(idx, D, M, vertex, *campos,
+			shs,
+			clamped,
+			(glm::vec3*)dL_dcolor,
+			(glm::vec3*)dL_dvertices3D,
+			(glm::vec3*)dL_dsh
+		);
+	}
 
 	float3 dL_ddepht = {0.0f, 0.0f, dL_dvertice_depth[idx]};
 	float3 transposed_dL_ddepth = transformPoint4x3Transpose(dL_ddepht, viewmatrix);
 
-	dL_dvertices3D[idx].x = transposed_dL_ddepth.x;
-	dL_dvertices3D[idx].y = transposed_dL_ddepth.y;
-	dL_dvertices3D[idx].z = transposed_dL_ddepth.z;
+	dL_dvertices3D[idx].x += transposed_dL_ddepth.x;
+	dL_dvertices3D[idx].y += transposed_dL_ddepth.y;
+	dL_dvertices3D[idx].z += transposed_dL_ddepth.z;
 
+	// Barycentric dL/d(pixel) is the global per-vertex sum produced by the render
+	// kernel. Apply the projection Jacobian exactly once per vertex.
+	{
+		const int v = idx;
+		const float x = vertices[3*v + 0];
+		const float y = vertices[3*v + 1];
+		const float z = vertices[3*v + 2];
+		const float w_clip = proj[3]*x + proj[7]*y + proj[11]*z + proj[15];
+		const float p_w = 1.0f / (w_clip + 0.0000001f);
+		const float clip_x = proj[0]*x + proj[4]*y + proj[8]*z + proj[12];
+		const float clip_y = proj[1]*x + proj[5]*y + proj[9]*z + proj[13];
+		const float mul_x = clip_x * p_w * p_w;
+		const float mul_y = clip_y * p_w * p_w;
+		const float sx = 0.5f * (float)W;
+		const float sy = 0.5f * (float)H;
+		const float gx = dL_dpoints2D[v * 2 + 0];
+		const float gy = dL_dpoints2D[v * 2 + 1];
+		dL_dvertices3D[v].x += (proj[0]*p_w - proj[3]*mul_x)*gx*sx + (proj[1]*p_w - proj[3]*mul_y)*gy*sy;
+		dL_dvertices3D[v].y += (proj[4]*p_w - proj[7]*mul_x)*gx*sx + (proj[5]*p_w - proj[7]*mul_y)*gy*sy;
+		dL_dvertices3D[v].z += (proj[8]*p_w - proj[11]*mul_x)*gx*sx + (proj[9]*p_w - proj[11]*mul_y)*gy*sy;
+	}
 }
 
  
@@ -285,6 +325,8 @@
 	 const float2* dL_dnormals,
 	 const float* dL_doffsets,
 	 float3* dL_dmean2D,
+	 const float* dL_dpoints2D,
+	 const float* dL_dd,
 	 float* dL_dopacity,
 	 float* dL_dnormal3D,
 	 float* dL_dcolor,
@@ -385,8 +427,40 @@
     	loss_points_y[indices[cumsum_for_triangle + (i + 1) % 3]] += dL_dp2_conv.y;
 	}
  
+	 {
+		const float dL_dd_tri = dL_dd[idx];
+		if (fabsf(dL_dd_tri) > 0.0f) {
+			const float2 P0 = p_image[cumsum_for_triangle + 0];
+			const float2 P1 = p_image[cumsum_for_triangle + 1];
+			const float2 P2 = p_image[cumsum_for_triangle + 2];
+			const float cross2 = (P1.x-P0.x)*(P2.y-P0.y) - (P1.y-P0.y)*(P2.x-P0.x);
+			const float area = 0.5f * fabsf(cross2);
+			const float len01 = sqrtf((P0.x-P1.x)*(P0.x-P1.x)+(P0.y-P1.y)*(P0.y-P1.y));
+			const float len02 = sqrtf((P0.x-P2.x)*(P0.x-P2.x)+(P0.y-P2.y)*(P0.y-P2.y));
+			const float len12 = sqrtf((P1.x-P2.x)*(P1.x-P2.x)+(P1.y-P2.y)*(P1.y-P2.y));
+			const float perim = len01+len02+len12;
+			if (area > 1e-12f && perim > 1e-8f) {
+				const float sgn = cross2 >= 0.0f ? 1.0f : -1.0f;
+				const float dA0x=0.5f*sgn*(P1.y-P2.y), dA0y=0.5f*sgn*(P2.x-P1.x);
+				const float dA1x=0.5f*sgn*(P2.y-P0.y), dA1y=0.5f*sgn*(P0.x-P2.x);
+				const float dA2x=0.5f*sgn*(P0.y-P1.y), dA2y=0.5f*sgn*(P1.x-P0.x);
+				const float dP0x=(P0.x-P2.x)/len02+(P0.x-P1.x)/len01, dP0y=(P0.y-P2.y)/len02+(P0.y-P1.y)/len01;
+				const float dP1x=(P1.x-P2.x)/len12+(P1.x-P0.x)/len01, dP1y=(P1.y-P2.y)/len12+(P1.y-P0.y)/len01;
+				const float dP2x=(P2.x-P1.x)/len12+(P2.x-P0.x)/len02, dP2y=(P2.y-P1.y)/len12+(P2.y-P0.y)/len02;
+				const float invP2=1.0f/(perim*perim);
+				loss_points_x[0]+=dL_dd_tri*(-2.f)*(dA0x*perim-area*dP0x)*invP2;
+				loss_points_y[0]+=dL_dd_tri*(-2.f)*(dA0y*perim-area*dP0y)*invP2;
+				loss_points_x[1]+=dL_dd_tri*(-2.f)*(dA1x*perim-area*dP1x)*invP2;
+				loss_points_y[1]+=dL_dd_tri*(-2.f)*(dA1y*perim-area*dP1y)*invP2;
+				loss_points_x[2]+=dL_dd_tri*(-2.f)*(dA2x*perim-area*dP2x)*invP2;
+				loss_points_y[2]+=dL_dd_tri*(-2.f)*(dA2y*perim-area*dP2y)*invP2;
+			}
+		}
+	 }
 	 float3 dL_ddepht = {0.0f, 0.0f, dL_dmean2D[idx].x};
 	 float3 transposed_dL_ddepth = transformPoint4x3Transpose(dL_ddepht, viewmatrix);
+	 const float pixel_scale_x = 0.5f * (float)W;
+	 const float pixel_scale_y = 0.5f * (float)H;
 
 	 for (int i = 0; i < 3; i++) {
  
@@ -395,9 +469,9 @@
 		float mul1 = (proj[0] * vertices[3 * vertex_index] + proj[4] * vertices[3 * vertex_index + 1] + proj[8] * vertices[3 * vertex_index + 2] + proj[12]) * p_w[cumsum_for_triangle + i] * p_w[cumsum_for_triangle + i];
 		float mul2 = (proj[1] * vertices[3 * vertex_index] + proj[5] * vertices[3 * vertex_index + 1] + proj[9] * vertices[3 * vertex_index + 2] + proj[13]) * p_w[cumsum_for_triangle + i] * p_w[cumsum_for_triangle + i];
 				
-		dL_dvertices3D[vertex_index].x += (proj[0] * p_w[cumsum_for_triangle + i] - proj[3] * mul1) * loss_points_x[i]  + (proj[1] * p_w[cumsum_for_triangle + i] - proj[3] * mul2) * loss_points_y[i] + transposed_dL_ddepth.x / 3;
-		dL_dvertices3D[vertex_index].y += (proj[4] * p_w[cumsum_for_triangle + i] - proj[7] * mul1) * loss_points_x[i] + (proj[5] * p_w[cumsum_for_triangle + i] - proj[7] * mul2) * loss_points_y[i] + transposed_dL_ddepth.y / 3;
-		dL_dvertices3D[vertex_index].z += (proj[8] * p_w[cumsum_for_triangle + i] - proj[11] * mul1) * loss_points_x[i] + (proj[9] * p_w[cumsum_for_triangle + i] - proj[11] * mul2) * loss_points_y[i] + transposed_dL_ddepth.z / 3;
+		atomicAdd(&dL_dvertices3D[vertex_index].x, (proj[0] * p_w[cumsum_for_triangle + i] - proj[3] * mul1) * loss_points_x[i] * pixel_scale_x + (proj[1] * p_w[cumsum_for_triangle + i] - proj[3] * mul2) * loss_points_y[i] * pixel_scale_y + transposed_dL_ddepth.x / 3);
+		atomicAdd(&dL_dvertices3D[vertex_index].y, (proj[4] * p_w[cumsum_for_triangle + i] - proj[7] * mul1) * loss_points_x[i] * pixel_scale_x + (proj[5] * p_w[cumsum_for_triangle + i] - proj[7] * mul2) * loss_points_y[i] * pixel_scale_y + transposed_dL_ddepth.y / 3);
+		atomicAdd(&dL_dvertices3D[vertex_index].z, (proj[8] * p_w[cumsum_for_triangle + i] - proj[11] * mul1) * loss_points_x[i] * pixel_scale_x + (proj[9] * p_w[cumsum_for_triangle + i] - proj[11] * mul2) * loss_points_y[i] * pixel_scale_y + transposed_dL_ddepth.z / 3);
 		
 	 }
  
@@ -533,6 +607,20 @@
 
 	
 	// Backpropagate gradients to vertices (Normal&Depth)
+	{
+		const int nv0 = triangles_indices[cumsum_for_triangle + 0];
+		const int nv1 = triangles_indices[cumsum_for_triangle + 1];
+		const int nv2 = triangles_indices[cumsum_for_triangle + 2];
+		atomicAdd(&dL_dvertices3D[nv0].x, dL_dp0x);
+		atomicAdd(&dL_dvertices3D[nv0].y, dL_dp0y);
+		atomicAdd(&dL_dvertices3D[nv0].z, dL_dp0z);
+		atomicAdd(&dL_dvertices3D[nv1].x, dL_dp1x);
+		atomicAdd(&dL_dvertices3D[nv1].y, dL_dp1y);
+		atomicAdd(&dL_dvertices3D[nv1].z, dL_dp1z);
+		atomicAdd(&dL_dvertices3D[nv2].x, dL_dp2x);
+		atomicAdd(&dL_dvertices3D[nv2].y, dL_dp2y);
+		atomicAdd(&dL_dvertices3D[nv2].z, dL_dp2z);
+	}
 	vertex_index = triangles_indices[cumsum_for_triangle];
 	vertex_index = triangles_indices[cumsum_for_triangle + 1];
 	vertex_index = triangles_indices[cumsum_for_triangle + 2];
@@ -572,6 +660,7 @@
 	 float* __restrict__ dL_dnormal3D,
 	 float* __restrict__ dL_dcolors,
 	 float* __restrict__ dL_dpoints2D,
+	 float* __restrict__ dL_dd,
 	 float* __restrict__ dL_dvertice_depth)
  {
 	 // We rasterize again. Compute necessary block info.
@@ -714,7 +803,9 @@
 			 float phi_final = phi_x * phi_center_min.x;
 			 float Cx = fmaxf(0.0f,  __powf(phi_final, sigma));
  
-			 const float alpha = min(0.99f, con_o.w * Cx);
+			 const float alpha_raw = con_o.w * Cx;
+			 const bool alpha_saturated = alpha_raw >= 0.999f;
+			 const float alpha = min(0.999f, alpha_raw);
  
 			 if (alpha < 1.0f / 255.0f)
 				 continue;
@@ -806,6 +897,15 @@
 			 float dL_db0 = sum1;
 		 	 float dL_db1 = sum2;
 			 float dL_db2 = sum0;
+				 // Depth is interpolated with the same barycentrics.  The direct
+				 // vertex-depth path is above; this adds the missing dependence of
+				 // depth_interp on the vertex 2D positions.
+				 {
+					const float dL_dw_depth = dL_ddepth * weight_here;
+					dL_db0 += dL_dw_depth * depth_vertex_1;
+					dL_db1 += dL_dw_depth * depth_vertex_2;
+					dL_db2 += dL_dw_depth * depth_vertex_0;
+				 }
 
 			 if (contributor == median_contributor-1) {
 				  //dL_dz += dL_dmedian_depth;
@@ -913,8 +1013,15 @@
 				 bg_dot_dpixel += bg_color[i] * dL_dpixel[i];
 			 dL_dalpha += (-T_final / (1.f - alpha)) * bg_dot_dpixel;
  
+			 if (alpha_saturated)
+				dL_dalpha = 0.0f;
+
 			 // Helpful reusable temporary variables
 			 const float dL_dC = con_o.w * dL_dalpha;
+			 const float d_center = 1.0f / phi_center_min.x;
+			 if (fabsf(d_center) > 1e-12f) {
+				atomicAdd(&dL_dd[global_id], -dL_dC * sigma * Cx / d_center);
+			 }
 			
 			// Calculate gradient w.r.t phi_x 
 			float dL_dphi_x = dL_dC * (sigma / phi_x) * Cx;
@@ -960,6 +1067,8 @@
 	 const float2* dL_dnormals,
 	 const float* dL_doffsets,
 	 float3* dL_dmean2D,
+	 const float* dL_dpoints2D,
+	 const float* dL_dd,
 	 float* dL_dopacity,
 	 float* dL_dnormal3D,
 	 float* dL_dcolor,
@@ -991,6 +1100,8 @@
 		 (float2*) dL_dnormals,
 		 dL_doffsets,
 		 (float3*)dL_dmean2D,
+		 dL_dpoints2D,
+		 dL_dd,
 		 dL_dopacity,
 		 dL_dnormal3D,
 		 dL_dcolor,
@@ -1013,10 +1124,11 @@
 	const float* dL_dpoints2D,
 	glm::vec3* dL_dvertices3D,
 	float* dL_dsh,
-	const float* dL_dvertice_depth)
+	const float* dL_dvertice_depth,
+	bool use_sh)
  {
     computeVertexColorsCUDA<<<(V + 255) / 256, 256>>>(
-        V, D, M, W, H, viewmatrix, projmatrix, vertices, shs, clamped, campos, dL_dcolor, dL_dpoints2D, (glm::vec3*)dL_dvertices3D, dL_dsh, dL_dvertice_depth
+        V, D, M, W, H, viewmatrix, projmatrix, vertices, shs, clamped, campos, dL_dcolor, dL_dpoints2D, (glm::vec3*)dL_dvertices3D, dL_dsh, dL_dvertice_depth, use_sh
     );
  }
  
@@ -1048,6 +1160,7 @@
 	 float* dL_dnormal3D,
 	 float* dL_dcolors,
 	 float* dL_dpoints2D,
+	 float* dL_dd,
 	 float* dL_dvertice_depth
 	)
  {
@@ -1078,6 +1191,7 @@
 		 dL_dnormal3D,
 		 dL_dcolors,
 		 dL_dpoints2D,
+		 dL_dd,
 		 dL_dvertice_depth
 		 );
  }
