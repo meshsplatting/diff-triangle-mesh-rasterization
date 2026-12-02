@@ -69,9 +69,10 @@
 		const float* shs,
 		bool* clamped,
 		float* rgb,
-		float* vertex_depth, 
+		float* vertex_depth,
 		const float* viewmatrix,
-		const glm::vec3* cam_pos);
+		const glm::vec3* cam_pos,
+		bool use_sh);
  
 	 // Main rasterization method.
 	 void render(

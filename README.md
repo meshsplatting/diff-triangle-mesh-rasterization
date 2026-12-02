@@ -34,3 +34,26 @@ year         = {2023},
 url          = {https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/}
 }
 ```
+
+## Building from source and regression tests
+
+This branch includes backward-gradient corrections for the 7-channel
+rasterizer. See `GRADIENT_CORRECTIONS.md`, `GRADIENT_VALIDATION.md` and
+`KNOWN_LIMITATIONS.md`. The tracked `_C.*.so` is the upstream binary; rebuild
+the extension before running the tests and verify the loaded path.
+
+```bash
+git submodule update --init --recursive
+python setup.py build_ext --inplace
+python -c "import diff_triangle_rasterization._C as c; print(c.__file__)"
+
+python tests/rgar_gradient/test_gradients.py --extension-dir .
+python tests/rgar_gradient/test_projection.py --extension-dir .
+python tests/rgar_gradient/test_sh_degrees.py --extension-dir .
+python tests/rgar_gradient/test_alpha.py --extension-dir .
+python tests/rgar_gradient/test_precomp.py --extension-dir .
+python tests/rgar_gradient/test_shared_vertex.py --extension-dir .
+python tests/rgar_gradient/test_pixel_influence.py --extension-dir .
+```
+
+Do not commit the rebuilt binary.

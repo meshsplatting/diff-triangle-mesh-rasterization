@@ -59,6 +59,7 @@
 		 float* dL_dnormal3D,
 		 float* dL_dcolors,
 		 float* dL_dpoints2D,
+		 float* dL_dd,
 		 float* dL_dvertice_depth);
 
 	 void computeVertexColorGradients(
@@ -75,7 +76,8 @@
 		const float* dL_dpoints2D,
         glm::vec3* dL_dvertices3D,
         float* dL_dsh,
-		const float* dL_dvertice_depth);
+		const float* dL_dvertice_depth,
+		bool use_sh);
  
 	 void preprocess(
 		 int P, int D, int M,
@@ -100,6 +102,8 @@
 		 const float2* dL_dnormals,
 		 const float* dL_doffsets,
 		 float3* dL_dmean2D,
+		 const float* dL_dpoints2D,
+		 const float* dL_dd,
 		 float* dL_dopacity,
 		 float* dL_dnormal3D,
 		 float* dL_dcolor,
